@@ -1,11 +1,21 @@
-version: "3.8"
-
 services:
   redis-cache:
-    image: redis:7.4-alpine
+    image: docker.io/library/redis:7.4-alpine
     container_name: forrad_redis
+    user: "redis"
+    working_dir: /tmp
+    entrypoint:
+      - /usr/local/bin/redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
     expose:
       - "6379"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     networks:
       - forrad-net-v2
@@ -14,13 +24,19 @@ services:
     build:
       context: ./forrad-alerts
     container_name: forrad_alerts_api
+    init: true
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8001:8000"
     environment:
       - REDIS_URL=redis://redis-cache:6379
       - REDIS_HOST=redis-cache
+      - PYTHONUNBUFFERED=1
     depends_on:
       - redis-cache
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     networks:
       - forrad-net-v2
@@ -29,13 +45,34 @@ services:
     build:
       context: ./weather-proxy
     container_name: forrad_weather_proxy
+    init: true
     expose:
       - "5000"
     environment:
       - REDIS_IP=redis-cache
       - REDIS_PORT=6379
+      - PYTHONUNBUFFERED=1
     depends_on:
       - redis-cache
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    networks:
+      - forrad-net-v2
+
+  nomads-daemon:
+    build:
+      context: ./nomads-backend
+    container_name: forrad-nomads-daemon
+    init: true
+    expose:
+      - "5001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     networks:
       - forrad-net-v2
@@ -44,39 +81,25 @@ services:
     build:
       context: ./forcast-radar-app
     container_name: forrad_nextjs_gateway
+    init: true
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      # Environment variables for the Next.js application
-      # Redis configuration
       - REDIS_HOST=redis-cache
       - REDIS_URL=redis://redis-cache:6379
-
-      # Client-side (Browser routing across your local network)
-      # - NEXT_PUBLIC_API_URL=http://192.168.50.101:8000
-
-      # Server-side (Internal Docker DNS routing)
       - INTERNAL_WEATHER_PROXY_URL=http://weather-proxy:5000
-
-      # Nomads Daemon URL (Internal Docker DNS routing)
       - INTERNAL_NOMADS_DAEMON_URL=http://nomads-daemon:5001
-
-      # Alerts API URL (Internal Docker DNS routing)
       - INTERNAL_ALERTS_API_URL=http://forrad_alerts_api:8000
-
     depends_on:
+      - redis-cache
       - forrad-alerts
       - weather-proxy
+      - nomads-daemon
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
-    networks:
-      - forrad-net-v2
-
-  nomads-daemon:
-    build: ./nomads-backend
-    container_name: forrad-nomads-daemon
-    restart: unless-stopped
-    expose:
-      - "5001"
     networks:
       - forrad-net-v2
 

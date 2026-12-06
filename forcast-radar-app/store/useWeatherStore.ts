@@ -1,19 +1,56 @@
 import { create } from "zustand";
-import { ForRadAlert } from "../lib/types";
+import { ForRadAlert } from "@/lib/types";
 
+export type { ForRadAlert, ForRadAlert as WeatherAlert } from "@/lib/types";
+
+export type SSEConnectionStatus =
+  | "connecting"
+  | "connected"
+  | "disconnected"
+  | "error";
+
+// ==============================================================================
+// PURE STATE RECONCILIATION LOGIC (Isolated from Store Creation)
+// ==============================================================================
+export function reconcileSelectedAlert(
+  currentSelected: ForRadAlert | null,
+  incomingAlerts: ForRadAlert[]
+): ForRadAlert | null {
+  if (incomingAlerts.length === 0) {
+    return null;
+  }
+  if (!currentSelected) {
+    return null;
+  }
+  const updatedMatch = incomingAlerts.find(
+    (alert) => alert.alert_id === currentSelected.alert_id
+  );
+  return updatedMatch ?? currentSelected;
+}
+
+// ==============================================================================
+// ZUSTAND STORE CONTRACT & IMPLEMENTATION
+// ==============================================================================
 export interface WeatherState {
   unit: "imperial" | "metric";
   toggleUnit: () => void;
-
-  selectedAlert: ForRadAlert | null;
-  setSelectedAlert: (alert: ForRadAlert | null) => void;
 
   activeAlerts: ForRadAlert[];
   setActiveAlerts: (alerts: ForRadAlert[]) => void;
   setAlerts: (alerts: ForRadAlert[]) => void;
 
+  selectedAlert: ForRadAlert | null;
+  setSelectedAlert: (alert: ForRadAlert | null) => void;
+  selectAlert: (alert: ForRadAlert | null) => void;
+
+  sseConnectionStatus: SSEConnectionStatus;
+  setSseStatus: (status: SSEConnectionStatus) => void;
+
   isAlertStreamConnected: boolean;
   setAlertStreamConnected: (connected: boolean) => void;
+
+  lastHeartbeat: string | null;
+  setLastHeartbeat: (isoTimestamp: string | null) => void;
 
   isSidebarOpen: boolean;
   setSidebarOpen: (isOpen: boolean) => void;
@@ -25,31 +62,12 @@ export interface WeatherState {
   toggleDebugger: () => void;
 }
 
-const reconcileSelectedAlert = (
-  currentSelected: ForRadAlert | null,
-  incomingAlerts: ForRadAlert[]
-): ForRadAlert | null => {
-  if (incomingAlerts.length === 0) {
-    return currentSelected;
-  }
-  if (!currentSelected) {
-    return incomingAlerts[0];
-  }
-  const exactMatch = incomingAlerts.find(
-    (a) => a.alert_id === currentSelected.alert_id
-  );
-  return exactMatch || incomingAlerts[0];
-};
-
 export const useWeatherStore = create<WeatherState>((set) => ({
   unit: "imperial",
   toggleUnit: () =>
     set((state) => ({
       unit: state.unit === "imperial" ? "metric" : "imperial",
     })),
-
-  selectedAlert: null,
-  setSelectedAlert: (alert) => set({ selectedAlert: alert }),
 
   activeAlerts: [],
   setActiveAlerts: (alerts) =>
@@ -63,9 +81,31 @@ export const useWeatherStore = create<WeatherState>((set) => ({
       selectedAlert: reconcileSelectedAlert(state.selectedAlert, alerts),
     })),
 
+  selectedAlert: null,
+  setSelectedAlert: (alert) => set({ selectedAlert: alert }),
+  selectAlert: (alert) =>
+    set({
+      selectedAlert: alert,
+      isSidebarOpen: alert !== null,
+      isFloatOpen: alert !== null,
+    }),
+
+  sseConnectionStatus: "disconnected",
+  setSseStatus: (status) =>
+    set({
+      sseConnectionStatus: status,
+      isAlertStreamConnected: status === "connected",
+    }),
+
   isAlertStreamConnected: false,
   setAlertStreamConnected: (connected) =>
-    set({ isAlertStreamConnected: connected }),
+    set({
+      isAlertStreamConnected: connected,
+      sseConnectionStatus: connected ? "connected" : "disconnected",
+    }),
+
+  lastHeartbeat: null,
+  setLastHeartbeat: (isoTimestamp) => set({ lastHeartbeat: isoTimestamp }),
 
   isSidebarOpen: false,
   setSidebarOpen: (isOpen) => set({ isSidebarOpen: isOpen }),

@@ -10,8 +10,14 @@ import json
 # Load the secrets from your new .env file
 load_dotenv()
 
+NWS_USER_AGENT = os.getenv(
+    "NWS_USER_AGENT",
+    "ForRadWeatherApp/2.1 (https://forradwx.app; ops@forradwx.app)",
+)
+
 app = Flask(__name__)
-CORS(app)
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,https://dash.forradwx.com").split(",") if o.strip()]
+CORS(app, origins=ALLOWED_ORIGINS)
 @app.after_request
 def add_header(response):
     # This prevents Next.js and browsers from aggressively caching ANY route
@@ -26,7 +32,9 @@ cache = redis.Redis(
     host=os.getenv('REDIS_IP'),
     port=6379,
     password=os.getenv('REDIS_PASSWORD'),
-    decode_responses=True
+    decode_responses=True,
+    socket_connect_timeout=3,
+    socket_timeout=3,
 )
 
 #Initialization of Logger
@@ -34,6 +42,78 @@ logger = setup_logger("loggerWeatherProxy")
 
 
 # --- WX ALERTS ROUTE  ---
+
+# --- DATA-ISOLATED METEOROLOGICAL & MATRIX HELPERS ---
+import re
+
+COMPASS_SECTORS = (
+    "N", "NNE", "NE", "ENE",
+    "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW",
+    "W", "WNW", "NW", "NNW",
+)
+
+MULTI_WORD_PHRASES = (
+    ("Chance Showers And Thunderstorms", "Chc TStorm"),
+    ("Mostly Cloudy", "M. Cldy"),
+    ("Partly Cloudy", "P. Cldy"),
+    ("Rain and Snow", "Rain/Snw"),
+    ("Slight Chance", "Sl Chc"),
+    ("Mostly Sunny", "M. Snny"),
+    ("Partly Sunny", "P. Snny"),
+    ("Mostly Clear", "M. Clr"),
+    ("Areas Of", ""),
+)
+
+SINGLE_WORD_MAP = (
+    ("Thunderstorms", "T-Storms"),
+    ("Thunderstorm", "T-Storm"),
+    ("Showers", "Shwrs"),
+    ("Drizzle", "Drzzl"),
+    ("Flurries", "Flur"),
+    ("Freezing", "Frz"),
+    ("Patchy", "Ptchy"),
+    ("Breezy", "Brzy"),
+    ("Slight", "Slgt"),
+    ("Chance", "Chc"),
+    ("Light", "Lgt"),
+    ("Heavy", "Hvy"),
+    ("Sunny", "Sun"),
+    ("Clear", "Clr"),
+)
+
+
+def _nested_val(container, key):
+    """Safely extracts nested NWS observation values even when JSON key is null."""
+    if not isinstance(container, dict):
+        return None
+    nested = container.get(key)
+    return nested.get("value") if isinstance(nested, dict) else None
+
+
+def degrees_to_compass(degrees) -> str:
+    """Maps meteorological wind azimuth (0-360 deg) to a 16-point compass rose."""
+    if degrees is None:
+        return "VAR"
+    try:
+        numeric_deg = float(degrees)
+    except (ValueError, TypeError):
+        return "VAR"
+    idx = int(((numeric_deg % 360.0) + 11.25) // 22.5) % len(COMPASS_SECTORS)
+    return COMPASS_SECTORS[idx]
+
+
+def shorten_forecast(description: str) -> str:
+    """Shortens NWS forecast text for 64x32 RGB LED MatrixPortal displays."""
+    if not description:
+        return "Unknown"
+    result = str(description).strip()
+    for phrase, abbrev in MULTI_WORD_PHRASES:
+        result = re.sub(rf"\b{re.escape(phrase)}\b", abbrev, result, flags=re.IGNORECASE)
+    for word, abbrev in SINGLE_WORD_MAP:
+        result = re.sub(rf"\b{re.escape(word)}\b", abbrev, result, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", result).strip()
+
 
 @app.route('/api/alerts', methods=['GET'])
 def get_active_alerts():
@@ -136,7 +216,7 @@ def get_matrix_data():
 
 # The NWS requires a User-Agent with contact info, otherwise they block the request
 NWS_HEADERS = {
-    'User-Agent': '(ForRad Dashboard, bjgarner@uab.edu)',
+    'User-Agent': NWS_USER_AGENT,
     'Accept': 'application/geo+json'
 }
 
@@ -226,7 +306,7 @@ def get_nws_data():
         current = nws_data.get("properties", {})
         
         # 1. Temperature: Check NWS primary sensor first
-        temp_c = current.get("temperature", {}).get("value")
+        temp_c = _nested_val(current, "temperature")
         data_source = "NWS"
         
         if temp_c is not None:
@@ -275,8 +355,8 @@ def get_nws_data():
                 
         else:
             # Failsafe fallback: NWS Observations report wind in km/h
-            wind_dir_raw = current.get("windDirection", {}).get("value")
-            wind_speed_kmh = current.get("windSpeed", {}).get("value")
+            wind_dir_raw = _nested_val(current, "windDirection")
+            wind_speed_kmh = _nested_val(current, "windSpeed")
             
             if wind_speed_kmh is not None:
                 wind_speed_mph = round(wind_speed_kmh * 0.621371)
@@ -339,8 +419,8 @@ def get_nws_data():
             response.headers['Connection'] = 'close'
             return response
         else:
-            payload = {"forecast": "ERR", "status": f"Proxy Error: {str(e)}"}
-            response = make_response(jsonify(payload))
+            payload = {"forecast": "ERR", "status": "Upstream weather telemetry unavailable"}
+            response = make_response(jsonify(payload), 502)
             response.headers['Connection'] = 'close'
             return response
     

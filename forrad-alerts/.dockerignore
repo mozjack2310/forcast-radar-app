@@ -1,3 +1,9 @@
+# Secrets & Environment Files (Never bake into OCI layers)
+.env
+.env.*
+*.pem
+*.key
+
 # Virtual Environments & Host Packages
 venv/
 .venv/
@@ -11,6 +17,10 @@ __pycache__/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Tests & Local Logs
+tests/
+*.log
 
 # Git & Editor Artifacts
 .git

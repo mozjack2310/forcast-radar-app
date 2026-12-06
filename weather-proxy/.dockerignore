@@ -1,0 +1,19 @@
+# Secrets & Environment Files
+.env
+.env.*
+*.pem
+*.key
+
+# Python Caches & Local Environments
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+
+# Tests & Editor Metadata
+test_*.py
+.git
+.gitignore
+.vscode
+.DS_Store

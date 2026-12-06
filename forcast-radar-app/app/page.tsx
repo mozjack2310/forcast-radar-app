@@ -1,201 +1,336 @@
-import React from "react";
-import UnitToggle from "./components/UnitToggle";
-import ForecastCard from "./components/ForecastCard";
-import MapWrapper from "./components/MapWrapper";
-import CurrentConditionsCard from "./components/CurrentConditionsCard";
-import DebugConsole from "./components/DebugConsole";
-import AlertSidebar from "./components/AlertSidebar";
-import DebugAlertButton from "./components/DebugAlertButton";
-import AlertToast from "./components/AlertToast";
-import DebuggerDrawer from "./components/DebuggerDrawer";
-import {
-  NWSForecastPeriod,
-  NWSObservationResponse,
-  OpenMeteoCurrentResponse,
-} from "@/lib/types";
+"use client";
 
-export const dynamic = "force-dynamic";
+import React, { useEffect, useState } from "react";
+import { useAlertStream } from "@/hooks/useAlertStream";
+import { useWeatherStore } from "@/store/useWeatherStore";
+import { useRadarPlaybackStore } from "@/store/useRadarPlaybackStore";
+import type { ForRadForecastPeriod } from "@/lib/types";
+import MapWrapper from "@/app/components/MapWrapper";
+import CurrentConditionsCard from "@/app/components/CurrentConditionsCard";
+import ForecastCard from "@/app/components/ForecastCard";
+import DebugAlertButton from "@/app/components/DebugAlertButton";
+import AlertSidebar from "@/app/components/AlertSidebar";
+import FloatingAlertDetails from "@/app/components/FloatingAlertDetails";
+import AlertToast from "@/app/components/AlertToast";
 
-// We define the latitude and longitude for Birmingham, AL, which will be used to fetch both the forecast and the radar data. The station ID is also set for fetching current conditions from the NWS API.
-const LAT = 33.5186;
-const LON = -86.8104;
+/**
+ * Pure extractor normalizing polymorphic /api/forecast responses
+ * (Direct Array, { forecast: [] }, { periods: [] }, or NWS GeoJSON { properties: { periods: [] } })
+ */
+function extractForecastPeriods(payload: unknown): ForRadForecastPeriod[] {
+  if (!payload || typeof payload !== "object") {
+    return [];
+  }
+  if (Array.isArray(payload)) {
+    return payload as ForRadForecastPeriod[];
+  }
+  const record = payload as Record<string, unknown>;
+  if (Array.isArray(record.forecast)) {
+    return record.forecast as ForRadForecastPeriod[];
+  }
+  if (Array.isArray(record.periods)) {
+    return record.periods as ForRadForecastPeriod[];
+  }
+  if (
+    record.properties &&
+    typeof record.properties === "object" &&
+    Array.isArray((record.properties as Record<string, unknown>).periods)
+  ) {
+    return (record.properties as Record<string, unknown>)
+      .periods as ForRadForecastPeriod[];
+  }
+  return [];
+}
 
-const STATION_ID = "KBHM"; // Birmingham, AL station for current conditions
+export default function DashboardPage() {
+  // 1. Mount persistent SSE stream connection at root client level
+  const { isConnected, lastHeartbeat, error: streamError } = useAlertStream();
 
-async function getWeatherData() {
-  try {
-    const headers = { "User-Agent": "(forcast-radar-app, bjgarner@uab.edu)" };
+  // 2. Subscribe to global reactive weather & alert state
+  const activeAlerts = useWeatherStore((state) => state.activeAlerts);
+  const selectedAlert = useWeatherStore((state) => state.selectedAlert);
+  const selectAlert = useWeatherStore((state) => state.selectAlert);
+  const sseStatus = useWeatherStore((state) => state.sseConnectionStatus);
+  const isFloatOpen = useWeatherStore((state) => state.isFloatOpen);
+  const setFloatOpen = useWeatherStore((state) => state.setFloatOpen);
+  const isSidebarOpen = useWeatherStore((state) => state.isSidebarOpen);
+  const setSidebarOpen = useWeatherStore((state) => state.setSidebarOpen);
 
-    // 1. Get Grid Points (Cached for 24 hours)
-    const pointRes = await fetch(
-      `https://api.weather.gov/points/${LAT},${LON}`,
-      {
-        headers,
-        next: { revalidate: 86400 },
-      },
-    );
-    if (!pointRes.ok) throw new Error(`Gridpoint Error: ${pointRes.status}`);
-    const pointData = await pointRes.json();
+  // 3. Subscribe to NEXRAD Radar Layer state
+  const radarOpacity = useRadarPlaybackStore((state) => state.radarOpacity);
+  const setRadarOpacity = useRadarPlaybackStore(
+    (state) => state.setRadarOpacity
+  );
 
-    // 2. Get 7-Day Forecast (Cached for 1 hour)
-    const forecastRes = await fetch(pointData.properties.forecast, {
-      headers,
-      next: { revalidate: 3600 },
-    });
-    if (!forecastRes.ok)
-      throw new Error(`Forecast Error: ${forecastRes.status}`);
-    const forecastData = await forecastRes.json();
+  // 4. Hydrate 7-Day Extended Outlook via same-origin BFF (/api/forecast)
+  const [forecastPeriods, setForecastPeriods] = useState<
+    ForRadForecastPeriod[]
+  >([]);
+  const [isForecastLoading, setIsForecastLoading] = useState<boolean>(true);
 
-    // 3. Get Current Observations (Cached for 5 mins)
-    const obsRes = await fetch(
-      `https://api.weather.gov/stations/${STATION_ID}/observations/latest`,
-      {
-        headers,
-        next: { revalidate: 300 },
-      },
-    );
-    if (!obsRes.ok) throw new Error(`Observation Error: ${obsRes.status}`);
-    const obsData = await obsRes.json();
+  useEffect(() => {
+    let isMounted = true;
 
-    // 4. Get Open-Meteo Fallback Data (Cached for 5 mins)
-    let currentMeteoData = null;
-    try {
-      const meteoRes = await fetch(
-        `https://api.open-meteo.com/v1/forecast?latitude=${LAT}&longitude=${LON}&current=temperature_2m,cloud_cover,precipitation,wind_speed_10m,wind_direction_10m,uv_index,apparent_temperature,is_day,surface_pressure&temperature_unit=fahrenheit&wind_speed_unit=mph`,
-        { next: { revalidate: 300 } },
-      );
-
-      if (meteoRes.ok) {
-        const meteoJson = await meteoRes.json();
-        currentMeteoData = meteoJson.current;
+    const fetchForecast = async () => {
+      try {
+        const res = await fetch("/api/outlook", {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const json: unknown = await res.json();
+          const periods = extractForecastPeriods(json);
+          if (isMounted && periods.length > 0) {
+            setForecastPeriods(periods);
+          }
+        }
+      } catch {
+        // Retain existing forecast state on transient network error
+      } finally {
+        if (isMounted) {
+          setIsForecastLoading(false);
+        }
       }
-    } catch (meteoError) {
-      console.warn("Open-Meteo is offline, sticking strictly to NWS data.");
-    }
-
-    // Return the exact raw JSON shape your React components demand
-    return {
-      forecast: forecastData.properties.periods,
-      currentNWS: obsData.properties,
-      currentMeteo: currentMeteoData, // <-- Secondary sensor online!
     };
-  } catch (error) {
-    console.error("NWS Web Fetch Failed:", error);
-    return { forecast: null, currentNWS: null, currentMeteo: null };
-  }
-}
 
+    fetchForecast();
+    const intervalId = setInterval(fetchForecast, 900000); // Revalidate every 15 mins
 
-async function getSSRTelemetry() {
-  const internalUrls = [
-    process.env.INTERNAL_ALERTS_API_URL,
-    process.env.FASTAPI_INTERNAL_URL,
-    "http://forrad-alerts:8000/api/v1/telemetry/current",
-    "http://forrad_alerts_api:8000/api/v1/telemetry/current",
-    "http://127.0.0.1:8000/api/v1/telemetry/current",
-  ].filter(Boolean) as string[];
-
-  for (const url of internalUrls) {
-    try {
-      const res = await fetch(url, {
-        cache: "no-store",
-        signal: AbortSignal.timeout(3000),
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-export default async function Home() {
-  const initialTelemetry = await getSSRTelemetry();
-  // 1. Await the data without destructuring it yet
-  const weatherData = await getWeatherData();
-
-  // 2. Safely extract, defaulting to null if the proxy failed
-  const forecast = weatherData?.forecast || null;
-  const currentNWS = weatherData?.currentNWS || null;
-  const currentMeteo = weatherData?.currentMeteo || null;
+    return () => {
+      isMounted = false;
+      clearInterval(intervalId);
+    };
+  }, []);
 
   return (
-    <main className="min-h-screen bg-[#000000] p-8 max-w-7xl mx-auto relative">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center gap-4 mb-8">
-        {/* The Main Gradient Title */}
-        <h1 className="text-3xl md:text-4xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-[#00c4f5] to-blue-600 drop-shadow-sm tracking-tight">
-          Birmingham Forecast & Radar
-        </h1>
+    <div className="relative w-full flex flex-col gap-6 text-slate-900 dark:text-slate-50 transition-colors duration-200">
+      {/* Telemetry Sub-Header Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-lg transition-colors duration-200">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-cyan-500/10 border border-cyan-500/20 text-cyan-600 dark:text-cyan-400 font-mono font-bold text-sm">
+            WX
+          </div>
+          <div>
+            <h1 className="text-sm font-bold tracking-wide uppercase text-slate-900 dark:text-white font-mono">
+              ForRad Operations Center
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+              BMX Birmingham / Central Alabama Tactical Radar
+            </p>
+          </div>
+        </div>
 
-        {/* The Live Telemetry Badge */}
-        <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-cyan-500/10 border border-cyan-500/20 shadow-sm w-fit">
-          <span className="w-2 h-2 rounded-full bg-[#00c4f5] animate-pulse"></span>
-          <span className="text-[#00c4f5] text-xs font-mono tracking-widest uppercase font-semibold">
-            Live Telemetry
+        {/* SSE Stream Diagnostics */}
+        <div className="flex items-center gap-4 text-xs font-mono">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                isConnected
+                  ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]"
+                  : sseStatus === "connecting"
+                  ? "bg-yellow-400 animate-pulse"
+                  : "bg-red-500"
+              }`}
+            />
+            <span className="text-slate-700 dark:text-slate-200 uppercase">
+              SSE: {sseStatus}
+            </span>
+          </div>
+
+          <div className="hidden sm:block text-slate-300 dark:text-slate-600">
+            |
+          </div>
+
+          <div className="text-slate-600 dark:text-slate-300">
+            Active Hazards:{" "}
+            <span className="font-bold text-cyan-600 dark:text-cyan-400">
+              {activeAlerts.length}
+            </span>
+          </div>
+
+          {lastHeartbeat && (
+            <>
+              <div className="hidden sm:block text-slate-300 dark:text-slate-600">
+                |
+              </div>
+              <div className="hidden md:block text-slate-600 dark:text-slate-300">
+                Pulse:{" "}
+                <span className="text-slate-900 dark:text-slate-100">
+                  {lastHeartbeat.toLocaleTimeString()}
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+      </header>
+
+      {/* Stream Warning / Interruption Banner */}
+      {streamError && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs font-mono text-amber-700 dark:text-amber-300">
+          ⚠️ {streamError}
+        </div>
+      )}
+
+      {/* TOP TWO-THIRDS VIEWPORT: Primary Operations Spatial Grid */}
+      <div
+        id="radar"
+        className="relative grid grid-cols-1 lg:grid-cols-12 gap-6"
+      >
+        {/* Dynamic Leaflet Radar & GeoJSON Polygon Engine (8 of 12 Columns on Desktop) */}
+        <section className="lg:col-span-8 min-h-[520px] h-[70vh] flex flex-col">
+          <MapWrapper />
+        </section>
+
+        {/* Upper-Right Telemetry & Tactical Radar Deck (4 of 12 Columns on Desktop) */}
+        <aside className="lg:col-span-4 flex flex-col gap-4">
+          {/* Card 1: Live KBHM / Open-Meteo Current Conditions (60s SWR) */}
+          <CurrentConditionsCard />
+
+          {/* Card 2: Docked Scrollable 5-Category Active NWS Alert Feed */}
+          <AlertToast />
+
+          {/* Card 2: Spatial Target Inspection & HUD Controls */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-lg transition-colors duration-200">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-xs font-mono uppercase tracking-wider text-cyan-600 dark:text-cyan-400 font-bold">
+                Spatial Target Inspection
+              </h2>
+              {selectedAlert && (
+                <button
+                  type="button"
+                  onClick={() => selectAlert(null)}
+                  className="text-[10px] font-mono text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 hover:border-slate-500 transition-colors cursor-pointer"
+                >
+                  Reset Camera
+                </button>
+              )}
+            </div>
+
+            {selectedAlert ? (
+              <div className="flex flex-col gap-3 font-mono text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-900 dark:text-white font-bold uppercase">
+                    {selectedAlert.event_type}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-red-600/20 border border-red-500/40 text-red-600 dark:text-red-400 text-[10px] font-bold uppercase">
+                    {selectedAlert.severity_level}
+                  </span>
+                </div>
+
+                <div className="text-slate-700 dark:text-slate-200 leading-relaxed text-[11px]">
+                  {selectedAlert.headline}
+                </div>
+
+                <div className="text-slate-500 dark:text-slate-400 text-[11px] border-t border-slate-200 dark:border-slate-800 pt-2">
+                  <span className="text-slate-700 dark:text-slate-300 font-semibold">
+                    Areas:
+                  </span>{" "}
+                  {selectedAlert.active_areas?.join(", ") || "None"}
+                </div>
+
+                <div className="flex flex-col gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setFloatOpen(!isFloatOpen)}
+                    className="w-full py-1.5 px-3 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-mono font-semibold transition-colors cursor-pointer"
+                  >
+                    {isFloatOpen ? "Hide Floating HUD" : "Show Floating HUD"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(!isSidebarOpen)}
+                    className="w-full py-1.5 px-3 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-700 dark:text-cyan-300 text-xs font-mono font-semibold transition-colors cursor-pointer"
+                  >
+                    {isSidebarOpen
+                      ? "Hide Bulletin Drawer"
+                      : "Open Bulletin Drawer"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="text-slate-500 dark:text-slate-400 text-xs font-mono py-5 px-3 text-center border border-dashed border-slate-300 dark:border-slate-800 rounded-lg bg-slate-50 dark:bg-slate-950/60">
+                Click a threat polygon or spawn a synthetic warning to inspect
+                NWS bulletin.
+              </div>
+            )}
+          </div>
+
+          {/* Card 3: Tactical NEXRAD Layer & Opacity Deck */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-lg font-mono text-xs flex flex-col gap-3 transition-colors duration-200">
+            <div className="flex items-center justify-between">
+              <span className="uppercase tracking-wider text-slate-700 dark:text-slate-300 font-bold">
+                NEXRAD N0Q Reflectivity
+              </span>
+              <span className="text-cyan-600 dark:text-cyan-400 font-bold">
+                {Math.round(radarOpacity * 100)}%
+              </span>
+            </div>
+
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round(radarOpacity * 100)}
+              onChange={(e) => setRadarOpacity(Number(e.target.value) / 100)}
+              aria-label="NEXRAD Radar Layer Opacity"
+              className="w-full accent-cyan-500 dark:accent-cyan-400 cursor-pointer"
+            />
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setRadarOpacity(0)}
+                className="flex-1 py-1 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[11px] transition-colors cursor-pointer"
+              >
+                Mute Radar
+              </button>
+              <button
+                type="button"
+                onClick={() => setRadarOpacity(0.75)}
+                className="flex-1 py-1 px-2 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-cyan-700 dark:text-cyan-300 text-[11px] transition-colors cursor-pointer"
+              >
+                Default (75%)
+              </button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* BOTTOM ONE-THIRD VIEWPORT: 7-Day Extended Meteorological Outlook */}
+      <section id="forecast" className="flex flex-col gap-4 pt-2">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-mono uppercase tracking-wider font-bold text-slate-900 dark:text-white">
+            7-Day Extended Meteorological Outlook
+          </h2>
+          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            NWS BMX Gridpoint Forecast
           </span>
         </div>
 
-        {/* Drop the visual toggle right here! */}
-        <UnitToggle />
-      </div>
-      {/* 2. The Conditional Layout Swap */}
-      <div className="flex flex-col gap-8">
-        {/* --- 1. Current Conditions Failsafe --- */}
-        <div>
-          {currentNWS && currentMeteo ? (
-            <CurrentConditionsCard initialData={initialTelemetry} />
-          ) : (
-            // The Offline UI State
-            <div className="flex flex-col items-center justify-center h-48 border-2 border-dashed border-gray-700 rounded-xl bg-slate-100 dark:bg-gray-900/50">
-              <span className="text-yellow-500 font-mono text-xl font-bold mb-2">
-                ⚠ SYSTEM AWAITING DATA
-              </span>
-              <span className="text-gray-400 font-mono text-sm">
-                Proxy initializing or waiting out API rate limit...
-              </span>
-            </div>
-          )}
-        </div>
-        {/* The Live Radar (Right Two-Thirds) */}
-        <div className="flex flex-col h-full mb-8">
-          {/* This calls the wrapper, which safely loads the map */}
-          <MapWrapper />
-        </div>
-      </div>
-      {/* The Forecast Cards Grid */}
-      {/* --- 2. The 7-Day Forecast Failsafe --- */}
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(280px,1fr))] gap-4 w-full">
-        {forecast ? (
-          // If we have data, map it
-          forecast.map((period: NWSForecastPeriod) => (
-            <ForecastCard key={period.number} period={period} />
-          ))
+        {forecastPeriods.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-4 w-full">
+            {forecastPeriods.slice(0, 7).map((period) => (
+              <ForecastCard
+                key={period.number ?? period.name}
+                period={period}
+              />
+            ))}
+          </div>
         ) : (
-          // The Offline UI State
-          <div className="flex items-center justify-center h-32 border-2 border-dashed border-gray-700 rounded-xl bg-slate-100 dark:bg-gray-900/50">
-            <span className="text-yellow-500 font-mono text-lg font-bold">
-              ⚠ FORECAST MODEL OFFLINE
-            </span>
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 bg-white/60 dark:bg-slate-900/60 p-8 text-center font-mono text-xs text-slate-500 dark:text-slate-400">
+            {isForecastLoading
+              ? "Hydrating 7-Day NWS Gridpoint Forecast..."
+              : "⚠ Forecast telemetry awaiting next daemon cycle."}
           </div>
         )}
-      </div>
-      {/* The Debugger Drawer */}
-      <DebuggerDrawer>
-        {/* 3. The Debug Console */}
-        <DebugConsole data={{ currentMeteo, currentNWS, forecast }} />
-      </DebuggerDrawer>
+      </section>
 
-      {/* 4. The Alert Sidebar */}
+      {/* DOM Elevation Layer Stacks (z-1500 Toast, z-2000 HUD, z-4000 Sidebar, z-5000 Debug) */}
+      <FloatingAlertDetails />
       <AlertSidebar />
-
-      {/* 5. The Debug Alert Button */}
       <DebugAlertButton />
-
-      {/* 6. The Alert Toast */}
-      <AlertToast />
-    </main>
+    </div>
   );
 }

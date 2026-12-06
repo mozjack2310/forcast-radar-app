@@ -1,40 +1,80 @@
 import { NextResponse } from "next/server";
 import { createClient } from "redis";
 
-export async function GET() {
+export const dynamic = "force-dynamic";
+
+function safeJsonParse(raw: string | null): unknown {
+  if (!raw || raw === "None") {
+    return null;
+  }
   try {
-    // Construct the Redis connection URL using your .env variables
-    const redisUrl = `redis://:${process.env.REDIS_PASSWORD}@${process.env.REDIS_IP}:6379`;
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
 
-    const client = createClient({ url: redisUrl });
+export async function GET() {
+  // CWE-489 Guard: Block unauthenticated debug route in production builds
+  if (process.env.NODE_ENV === "production") {
+    return NextResponse.json(
+      { status: "error", message: "Debug endpoint disabled in production" },
+      { status: 403 }
+    );
+  }
 
-    // Handle connection errors gracefully
-    client.on("error", (err) => console.error("Redis Client Error", err));
+  const redisHost = process.env.REDIS_HOST || process.env.REDIS_IP || "127.0.0.1";
+  const redisPort = process.env.REDIS_PORT || "6379";
+  const redisPassword = process.env.REDIS_PASSWORD || "";
+  const redisUser = process.env.REDIS_USER || "";
 
+  const authSegment = redisPassword
+    ? `${encodeURIComponent(redisUser)}:${encodeURIComponent(redisPassword)}@`
+    : "";
+  const redisUrl = `redis://${authSegment}${redisHost}:${redisPort}`;
+
+  const client = createClient({
+    url: redisUrl,
+    socket: {
+      connectTimeout: 3000,
+    },
+  });
+
+  client.on("error", (err) => console.error("[Redis Debug Route Error]:", err));
+
+  try {
     await client.connect();
 
-    // Fetch the raw JSON strings from your cache
-    const meteoData = await client.get("open_meteo_bridge_data");
-    const nwsData = await client.get("nws_current_forecast");
-    const activeAlert = await client.get("active_alert");
+    const [v2Telemetry, v2Alerts, v2AlertsHash, legacyMeteo, legacyForecast] =
+      await Promise.all([
+        client.get("forrad:telemetry:current"),
+        client.get("forrad:alerts:active"),
+        client.get("forrad:alerts:hash"),
+        client.get("open_meteo_bridge_data"),
+        client.get("nws_current_forecast"),
+      ]);
 
-    await client.disconnect();
-
-    // Unpack the strings back into JSON objects and return them
     return NextResponse.json({
       status: "success",
       cache: {
-        open_meteo: meteoData ? JSON.parse(meteoData) : null,
-        nws_forecast: nwsData ? JSON.parse(nwsData) : null,
-        active_alert: activeAlert !== "None" ? activeAlert : null,
+        v2_telemetry_current: safeJsonParse(v2Telemetry),
+        v2_alerts_active: safeJsonParse(v2Alerts),
+        v2_alerts_sha256: v2AlertsHash,
+        legacy_open_meteo: safeJsonParse(legacyMeteo),
+        legacy_nws_forecast: safeJsonParse(legacyForecast),
       },
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
-    console.error("Debug Route Error:", error);
+    console.error("[Debug Route Exception]:", error);
     return NextResponse.json(
-      { status: "error", message: "Failed to connect to Redis cache" },
-      { status: 500 },
+      { status: "error", message: "Failed to query Redis cache" },
+      { status: 500 }
     );
+  } finally {
+    // CWE-400 Guard: Always close the TCP socket on both success and exception paths
+    if (client.isOpen) {
+      await client.quit().catch(() => client.disconnect());
+    }
   }
 }

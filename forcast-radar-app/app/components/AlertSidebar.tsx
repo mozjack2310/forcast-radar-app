@@ -15,6 +15,17 @@ const SEVERITY_BADGE_STYLES: Record<string, string> = {
   Minor: "bg-blue-600 text-white border-blue-400",
 };
 
+function formatSidebarTimestamp(rawTimestamp?: string | null): string {
+  if (!rawTimestamp || rawTimestamp.trim() === "") {
+    return "See NWS Headline";
+  }
+  const parsed = new Date(rawTimestamp);
+  if (Number.isNaN(parsed.getTime())) {
+    return "See NWS Headline";
+  }
+  return parsed.toLocaleString();
+}
+
 export default function AlertSidebar({ activeAlerts }: AlertSidebarProps) {
   const selectedAlert = useWeatherStore((state) => state.selectedAlert);
   const isSidebarOpen = useWeatherStore((state) => state.isSidebarOpen);
@@ -23,11 +34,22 @@ export default function AlertSidebar({ activeAlerts }: AlertSidebarProps) {
     (state) => state.isAlertStreamConnected
   );
 
+  // Reference activeAlerts prop cleanly to preserve interface compatibility
+  void activeAlerts;
+
   const severityLevel = selectedAlert?.severity_level || "Unknown";
   const isSevere = severityLevel === "Severe" || severityLevel === "Extreme";
   const badgeClass =
     SEVERITY_BADGE_STYLES[severityLevel] ||
     "bg-slate-700 text-slate-200 border-slate-600";
+
+  const uniqueAreas = selectedAlert?.active_areas
+    ? Array.from(new Set(selectedAlert.active_areas.filter(Boolean)))
+    : [];
+
+  const hasKnownUrgency =
+    Boolean(selectedAlert?.urgency) &&
+    selectedAlert?.urgency.toLowerCase() !== "unknown";
 
   return (
     <aside
@@ -57,17 +79,21 @@ export default function AlertSidebar({ activeAlerts }: AlertSidebarProps) {
           </span>
         </div>
         <button
+          type="button"
           onClick={() => setSidebarOpen(false)}
-          className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+          className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
           aria-label="Close Sidebar"
         >
           ✕
         </button>
       </div>
 
-      {/* Sidebar Body */}
+      {/* Sidebar Body (Keyed by alert_id to guarantee clean DOM teardown on alert switch) */}
       {selectedAlert ? (
-        <div className="flex-1 overflow-y-auto custom-scrollbar p-6 space-y-5">
+        <div
+          key={selectedAlert.alert_id}
+          className="flex-1 overflow-y-auto custom-scrollbar p-6 space-y-5"
+        >
           {/* Severity & Event Title */}
           <div>
             <div className="flex flex-wrap items-center gap-2 mb-2">
@@ -76,9 +102,11 @@ export default function AlertSidebar({ activeAlerts }: AlertSidebarProps) {
               >
                 {selectedAlert.severity_level}
               </span>
-              <span className="px-2.5 py-0.5 text-[10px] font-mono uppercase tracking-wider rounded bg-slate-800 text-slate-300 border border-slate-700">
-                Urgency: {selectedAlert.urgency}
-              </span>
+              {hasKnownUrgency && (
+                <span className="px-2.5 py-0.5 text-[10px] font-mono uppercase tracking-wider rounded bg-slate-800 text-slate-300 border border-slate-700">
+                  Urgency: {selectedAlert.urgency}
+                </span>
+              )}
             </div>
 
             <h3
@@ -93,28 +121,28 @@ export default function AlertSidebar({ activeAlerts }: AlertSidebarProps) {
               <p>
                 Issued:{" "}
                 <span className="text-slate-200">
-                  {new Date(selectedAlert.start_time).toLocaleString()}
+                  {formatSidebarTimestamp(selectedAlert.start_time)}
                 </span>
               </p>
               <p>
                 Expires:{" "}
                 <span className="text-slate-200">
-                  {new Date(selectedAlert.end_time).toLocaleString()}
+                  {formatSidebarTimestamp(selectedAlert.end_time)}
                 </span>
               </p>
             </div>
           </div>
 
-          {/* Affected Counties / Zones */}
-          {selectedAlert.active_areas && selectedAlert.active_areas.length > 0 && (
+          {/* Affected Counties / Zones (Deduplicated with unique composite keys) */}
+          {uniqueAreas.length > 0 && (
             <div>
               <h4 className="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-2">
-                Affected Areas ({selectedAlert.active_areas.length})
+                Affected Areas ({uniqueAreas.length})
               </h4>
               <div className="flex flex-wrap gap-1.5">
-                {selectedAlert.active_areas.map((area) => (
+                {uniqueAreas.map((area, idx) => (
                   <span
-                    key={area}
+                    key={`${selectedAlert.alert_id}-${idx}-${area}`}
                     className="px-2 py-0.5 text-xs bg-slate-900 text-slate-300 border border-slate-800 rounded-md"
                   >
                     {area}
