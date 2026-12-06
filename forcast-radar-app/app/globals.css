@@ -175,3 +175,34 @@ table {
   border-collapse: collapse;
   border-spacing: 0;
 } */
+/* ForRad Tactical Leaflet Overrides: Eliminate SVG focus rectangle & enforce high-contrast tooltips */
+.leaflet-interactive:focus {
+  outline: none;
+}
+
+.leaflet-tooltip.forrad-map-tooltip {
+  background-color: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 0.375rem;
+  padding: 0.375rem 0.625rem;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.55);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.leaflet-tooltip-top.forrad-map-tooltip::before {
+  border-top-color: rgba(15, 23, 42, 0.96);
+}
+
+.leaflet-tooltip-bottom.forrad-map-tooltip::before {
+  border-bottom-color: rgba(15, 23, 42, 0.96);
+}
+
+.leaflet-tooltip-left.forrad-map-tooltip::before {
+  border-left-color: rgba(15, 23, 42, 0.96);
+}
+
+.leaflet-tooltip-right.forrad-map-tooltip::before {
+  border-right-color: rgba(15, 23, 42, 0.96);
+}

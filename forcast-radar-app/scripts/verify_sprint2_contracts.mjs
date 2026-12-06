@@ -41,6 +41,21 @@ assert.ok(radarMapSrc.includes("buildAlertGeoJsonFeature"), "GeoJSON builder mis
 assert.ok(radarMapSrc.includes("resolveThreatRenderWeight"), "Threat Z-order sort missing");
 assert.ok(radarMapSrc.includes("World_Dark_Gray_Base"), "Esri Dark Gray basemap missing");
 assert.ok(radarMapSrc.includes("flyToBounds"), "Reactive flyToBounds camera lock missing");
+{
+  const radarMapContractSrc = fs.readFileSync(
+    path.join(ROOT, "app", "components", "RadarMap.tsx"),
+    "utf8"
+  );
+  const RADAR_SPATIAL_CONTRACTS = [
+    ["map.createPane(", "Meteorological Leaflet panes missing in RadarMap.tsx"],
+    ["resolveOverlappingClick(", "Ray-casting overlap click cycler missing in RadarMap.tsx"],
+    ["handleResetViewport", "Reset View viewport control missing in RadarMap.tsx"],
+    ["forrad-map-tooltip", "High-contrast Leaflet tooltip class missing in RadarMap.tsx"],
+  ];
+  for (const [token, message] of RADAR_SPATIAL_CONTRACTS) {
+    assert.ok(radarMapContractSrc.includes(token), message);
+  }
+}
 console.log("PASS: Canonical RadarMap.tsx, MapErrorBoundary, and anti-cycle guard verified.");
 
 // [4/8] Verify SSE Hook Event Listeners & Socket Teardown

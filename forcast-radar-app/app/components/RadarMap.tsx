@@ -4,6 +4,13 @@ import React, { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { useWeatherStore } from "@/store/useWeatherStore";
+import {
+  ALERT_PANE_CONFIGS,
+  resolveAlertPane,
+  resolveOverlappingClick,
+  sortAlertsForMapRender,
+  type SpatialAlertLike,
+} from "@/lib/alertSpatialStack";
 import { useRadarPlaybackStore } from "@/store/useRadarPlaybackStore";
 import { useMapResilience } from "@/hooks/useMapResilience";
 import { ForRadAlert } from "@/lib/types";
@@ -220,6 +227,10 @@ export default function RadarMap() {
   const activeAlerts = useWeatherStore((state) => state.activeAlerts);
   const selectedAlert = useWeatherStore((state) => state.selectedAlert);
   const selectAlert = useWeatherStore((state) => state.selectAlert);
+  const [overlapStack, setOverlapStack] = useState<{
+    hits: ForRadAlert[];
+    activeIndex: number;
+  } | null>(null);
   const radarOpacity = useRadarPlaybackStore((state) => state.radarOpacity);
 
   // Attach 100ms debounced requestAnimationFrame ResizeObserver & Theme/Drawer Resilience
@@ -254,6 +265,11 @@ export default function RadarMap() {
 
     L.control.zoom({ position: "bottomright" }).addTo(map);
 
+    ALERT_PANE_CONFIGS.forEach((paneCfg) => {
+      const paneEl = map.createPane(paneCfg.name);
+      paneEl.style.zIndex = String(paneCfg.zIndex);
+    });
+
     const vectorGroup = L.featureGroup().addTo(map);
     nexradWmsLayerRef.current = wmsLayer;
     vectorLayerGroupRef.current = vectorGroup;
@@ -277,7 +293,7 @@ export default function RadarMap() {
     }
   }, [radarOpacity]);
 
-  // 3. Render & Style GeoJSON Threat Polygons (Sorted so Extreme/Tornado Renders on Top)
+  // 3. Render & Style GeoJSON Threat Polygons (5 Meteorological Panes + Ray-Casting Overlap Cycler)
   useEffect(() => {
     const map = mapInstanceRef.current;
     const vectorGroup = vectorLayerGroupRef.current;
@@ -287,16 +303,29 @@ export default function RadarMap() {
 
     vectorGroup.clearLayers();
 
-    const sortedAlerts = [...activeAlerts].sort(
-      (a, b) => resolveThreatRenderWeight(a) - resolveThreatRenderWeight(b)
+    const alertById = new Map<string, ForRadAlert>(
+      activeAlerts.map((item) => [item.alert_id, item])
     );
+    const spatialAlerts: SpatialAlertLike[] = activeAlerts.map((item) => ({
+      alert_id: item.alert_id,
+      event_type: item.event_type,
+      severity_level: item.severity_level,
+      has_polygon: item.has_polygon,
+      polygon_coordinates: normalizePolygonCoordinates(item.polygon_coordinates),
+    }));
+    const sortedSpatial = sortAlertsForMapRender(spatialAlerts);
 
-    sortedAlerts.forEach((alert: ForRadAlert) => {
+    sortedSpatial.forEach((spatialItem) => {
+      const alert = alertById.get(spatialItem.alert_id);
+      if (!alert) {
+        return;
+      }
       const feature = buildAlertGeoJsonFeature(alert);
       if (!feature) {
         return;
       }
 
+      const paneConfig = resolveAlertPane(alert.event_type);
       const strokeColor = resolveThreatColor(
         feature.properties?.eventType,
         feature.properties?.severityLevel
@@ -304,22 +333,56 @@ export default function RadarMap() {
       const isSelected = selectedAlert?.alert_id === alert.alert_id;
 
       const geoJsonLayer = L.geoJSON(feature, {
+        pane: paneConfig.name,
         style: {
+          pane: paneConfig.name,
           color: strokeColor,
-          weight: isSelected ? 4 : 2,
+          weight: isSelected ? 4 : paneConfig.isWatch ? 2 : 2.5,
           opacity: isSelected ? 1.0 : 0.9,
+          dashArray: paneConfig.isWatch ? "6 4" : undefined,
           fillColor: strokeColor,
-          fillOpacity: isSelected ? 0.4 : 0.25,
+          fillOpacity: paneConfig.isWatch
+            ? isSelected
+              ? 0.24
+              : 0.14
+            : isSelected
+              ? 0.35
+              : 0.2,
         },
         onEachFeature: (_feat, polygonLayer) => {
           polygonLayer.bindTooltip(formatTooltipMarkup(alert), {
             sticky: true,
-            className:
-              "bg-slate-900/95 text-white px-2.5 py-1.5 rounded border border-slate-700 shadow-xl",
+            className: "forrad-map-tooltip",
           });
 
           polygonLayer.on("click", (event: L.LeafletMouseEvent) => {
             L.DomEvent.stopPropagation(event);
+            const currentId =
+              useWeatherStore.getState().selectedAlert?.alert_id ?? null;
+            const clickResult = resolveOverlappingClick(
+              event.latlng.lat,
+              event.latlng.lng,
+              spatialAlerts,
+              currentId
+            );
+
+            if (clickResult.selected) {
+              const resolvedHits = clickResult.hits
+                .map((h) => alertById.get(h.alert_id))
+                .filter((h): h is ForRadAlert => Boolean(h));
+              const target =
+                alertById.get(clickResult.selected.alert_id) ?? alert;
+
+              setOverlapStack(
+                resolvedHits.length > 1
+                  ? { hits: resolvedHits, activeIndex: clickResult.activeIndex }
+                  : null
+              );
+              selectAlert(target);
+              return;
+            }
+
+            setOverlapStack(null);
             selectAlert(alert);
           });
         },
@@ -366,9 +429,76 @@ export default function RadarMap() {
     }
   }, [selectedAlert]);
 
+  const handleResetViewport = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    setOverlapStack(null);
+    selectAlert(null);
+    const map = mapInstanceRef.current;
+    if (map) {
+      map.flyTo(MAP_CONFIG.defaultCenter, MAP_CONFIG.defaultZoom, {
+        duration: 0.9,
+      });
+    }
+  };
+
+  const handleCycleOverlapLayer = (
+    event: React.MouseEvent<HTMLButtonElement>
+  ) => {
+    event.stopPropagation();
+    if (!overlapStack || overlapStack.hits.length < 2) {
+      return;
+    }
+    const nextIndex = (overlapStack.activeIndex + 1) % overlapStack.hits.length;
+    const nextAlert = overlapStack.hits[nextIndex];
+    setOverlapStack({ hits: overlapStack.hits, activeIndex: nextIndex });
+    selectAlert(nextAlert);
+  };
+
+  const activeOverlapAlert =
+    overlapStack && overlapStack.hits.length > 1
+      ? overlapStack.hits[overlapStack.activeIndex]
+      : null;
+
   return (
     <div className="relative z-0 w-full h-full min-h-[450px] overflow-hidden rounded-xl border border-slate-800 bg-slate-950 shadow-inner">
       <div ref={mapContainerRef} className="w-full h-full z-0" />
+
+      {/* Top-Right Tactical Viewport Reset Control (KBHM Central AL) */}
+      <button
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={handleResetViewport}
+        title="Reset radar view to Central Alabama (KBHM) and clear selection"
+        aria-label="Reset radar view to KBHM"
+        className="absolute top-3 right-3 z-[460] flex items-center gap-1.5 rounded-lg border border-slate-600/90 bg-slate-900/90 px-2.5 py-1.5 text-[11px] font-mono font-bold text-slate-100 shadow-lg backdrop-blur-sm transition-colors hover:border-cyan-400 hover:bg-slate-800 hover:text-cyan-300 cursor-pointer"
+      >
+        <span aria-hidden="true">⌖</span>
+        <span>Reset View</span>
+      </button>
+
+      {/* Bottom-Left Overlapping Polygon Stack Switcher (Appears When Alerts Overlap) */}
+      {overlapStack && activeOverlapAlert && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute bottom-3 left-3 z-[460] flex items-center gap-2 rounded-lg border border-slate-600/90 bg-slate-900/95 px-3 py-1.5 text-[11px] font-mono text-slate-100 shadow-xl backdrop-blur-sm"
+        >
+          <span className="font-bold text-cyan-400">
+            Layer {overlapStack.activeIndex + 1}/{overlapStack.hits.length}:
+          </span>
+          <span className="max-w-[180px] truncate text-slate-200">
+            {activeOverlapAlert.event_type}
+          </span>
+          <button
+            type="button"
+            onClick={handleCycleOverlapLayer}
+            className="rounded border border-cyan-500/60 bg-cyan-950/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-cyan-200 transition-colors hover:bg-cyan-800/80 hover:text-white cursor-pointer"
+          >
+            Next Layer ↻
+          </button>
+        </div>
+      )}
     </div>
   );
 }
